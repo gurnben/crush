@@ -1,0 +1,138 @@
+package agent
+
+import (
+	"context"
+	"testing"
+
+	"charm.land/fantasy"
+	"charm.land/fantasy/providers/openaicompat"
+	"github.com/stretchr/testify/require"
+)
+
+// silentToolStepModel streams a reasoning-only step that ends with finish
+// "stop" on its first call — the shape a thinking-default server leaks a
+// tool call into — and a text answer on every later call. With
+// silentFirst unset it streams text on every call instead.
+type silentToolStepModel struct {
+	fakeLanguageModel
+	silentFirst bool
+	calls       int
+	seen        []fantasy.Call
+}
+
+func (m *silentToolStepModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	m.calls++
+	m.seen = append(m.seen, call)
+	silent := m.silentFirst && m.calls == 1
+	return func(yield func(fantasy.StreamPart) bool) {
+		if silent {
+			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningDelta, ID: "r", Delta: "planning"}) &&
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+			return
+		}
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "t"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "done"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "t"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+func collectStreamParts(t *testing.T, model fantasy.LanguageModel, call fantasy.Call) []fantasy.StreamPart {
+	t.Helper()
+	stream, err := model.Stream(t.Context(), call)
+	require.NoError(t, err)
+	var parts []fantasy.StreamPart
+	for part := range stream {
+		parts = append(parts, part)
+	}
+	return parts
+}
+
+func toolStepCall() fantasy.Call {
+	return fantasy.Call{
+		Tools: []fantasy.Tool{&fantasy.FunctionTool{Name: "echo"}},
+		ProviderOptions: fantasy.ProviderOptions{
+			openaicompat.Name: &openaicompat.ProviderOptions{},
+		},
+	}
+}
+
+func TestEmptyTurnRetryModel_RetriesSilentToolStep(t *testing.T) {
+	t.Parallel()
+
+	inner := &silentToolStepModel{silentFirst: true}
+	model := newEmptyTurnRetryModel(inner)
+
+	parts := collectStreamParts(t, model, toolStepCall())
+
+	require.Equal(t, 2, inner.calls, "the silent step must be re-requested once")
+
+	retryOpts, ok := inner.seen[1].ProviderOptions[openaicompat.Name].(*openaicompat.ProviderOptions)
+	require.True(t, ok)
+	kwargs, ok := retryOpts.ExtraBody["chat_template_kwargs"].(map[string]any)
+	require.True(t, ok, "the retry must force the reasoning channel off")
+	require.Equal(t, false, kwargs["enable_thinking"])
+
+	firstOpts := inner.seen[0].ProviderOptions[openaicompat.Name].(*openaicompat.ProviderOptions)
+	require.Nil(t, firstOpts.ExtraBody, "the original call's options must not be mutated")
+
+	var finishes int
+	sawReasoning, sawText := false, false
+	for _, part := range parts {
+		switch part.Type {
+		case fantasy.StreamPartTypeFinish:
+			finishes++
+		case fantasy.StreamPartTypeReasoningDelta:
+			sawReasoning = true
+		case fantasy.StreamPartTypeTextDelta:
+			sawText = true
+		}
+	}
+	require.Equal(t, 1, finishes, "the retried answer must carry the only finish part")
+	require.True(t, sawReasoning, "the silent attempt's reasoning must stay in the stream")
+	require.True(t, sawText, "the retry's answer must complete the turn")
+}
+
+func TestEmptyTurnRetryModel_TextStepNotRetried(t *testing.T) {
+	t.Parallel()
+
+	inner := &silentToolStepModel{}
+	model := newEmptyTurnRetryModel(inner)
+
+	parts := collectStreamParts(t, model, toolStepCall())
+
+	require.Equal(t, 1, inner.calls, "a step with text must not be retried")
+	require.Len(t, parts, 4)
+}
+
+func TestEmptyTurnRetryModel_ToollessCallNotRetried(t *testing.T) {
+	t.Parallel()
+
+	inner := &silentToolStepModel{silentFirst: true}
+	model := newEmptyTurnRetryModel(inner)
+
+	call := toolStepCall()
+	call.Tools = nil
+	parts := collectStreamParts(t, model, call)
+
+	require.Equal(t, 1, inner.calls, "a call without tools keeps its silent step")
+	require.Equal(t, fantasy.StreamPartTypeFinish, parts[len(parts)-1].Type)
+}
+
+func TestEmptyTurnRetryModel_WithoutCompatOptionsNotRetried(t *testing.T) {
+	t.Parallel()
+
+	inner := &silentToolStepModel{silentFirst: true}
+	model := newEmptyTurnRetryModel(inner)
+
+	call := fantasy.Call{Tools: []fantasy.Tool{&fantasy.FunctionTool{Name: "echo"}}}
+	parts := collectStreamParts(t, model, call)
+
+	require.Equal(t, 1, inner.calls, "a step whose options cannot be overridden is left alone")
+	require.Equal(t, fantasy.StreamPartTypeFinish, parts[len(parts)-1].Type)
+}
+
+func TestNewEmptyTurnRetryModel_Nil(t *testing.T) {
+	t.Parallel()
+	require.Nil(t, newEmptyTurnRetryModel(nil))
+}
