@@ -920,6 +920,27 @@ func buildProviderOptions(model Model, providerCfg config.ProviderConfig, withDe
 			if model.CatwalkCfg.CanReason() && !shouldSetEffort {
 				extraBody["enable_thinking"] = model.ModelCfg.Think
 			}
+
+		default:
+			// Generic OpenAI-compatible servers (vLLM, llama.cpp, gufo,
+			// custom providers) commonly default their chat template to
+			// thinking-on and open the reply inside the reasoning channel.
+			// Send the model's own setting explicitly so the server
+			// default cannot override it; servers that do not know the
+			// field ignore it. Without this, a tool-bearing step on such
+			// a server can come back empty: the model writes its tool
+			// call into the reasoning channel and the step ends with no
+			// content and no tool calls.
+			enableThinking := model.ModelCfg.Think
+			extraBody["chat_template_kwargs"] = map[string]any{
+				"enable_thinking": enableThinking,
+			}
+			if !enableThinking {
+				// gufo rejects a request whose reasoning controls
+				// disagree (reasoning_effort implies thinking on),
+				// and effort shapes a channel that is not open.
+				delete(mergedOptions, "reasoning_effort")
+			}
 		}
 
 		// Without defaults the user's own extra_body is sent as is.
@@ -1416,6 +1437,7 @@ func (c *coordinator) buildModelFromSelection(ctx context.Context, modelCfg conf
 	languageModel = newRefusalRetryModel(languageModel)
 	languageModel = newThinkingReplayModel(languageModel)
 	languageModel = newToolCallFinishModel(languageModel)
+	languageModel = newEmptyTurnRetryModel(languageModel)
 
 	// Hyper completions no longer report the hypercredit balance, so wrap
 	// the Hyper models to fetch it from /v1/credits on every request.
