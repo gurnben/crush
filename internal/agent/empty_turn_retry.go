@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"strings"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/openaicompat"
@@ -38,15 +39,23 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 	retryCall, canRetry := thinkingOffCall(call)
 	return func(yield func(fantasy.StreamPart) bool) {
 		sawText, sawToolCall := false, false
+		leakedCall := false
 		heldFinish, held := fantasy.StreamPart{}, false
+		textBuf := strings.Builder{}
 		inner(func(part fantasy.StreamPart) bool {
 			switch part.Type {
 			case fantasy.StreamPartTypeTextDelta, fantasy.StreamPartTypeTextStart:
 				sawText = true
+				if len(call.Tools) > 0 {
+					textBuf.WriteString(part.Delta)
+					if !leakedCall && looksLikeToolCallJSON(textBuf.String()) {
+						leakedCall = true
+					}
+				}
 			case fantasy.StreamPartTypeToolCall:
 				sawToolCall = true
 			case fantasy.StreamPartTypeFinish:
-				if canRetry && !sawText && !sawToolCall && len(call.Tools) > 0 {
+				if canRetry && !sawToolCall && len(call.Tools) > 0 && (!sawText || leakedCall) {
 					held, heldFinish = true, part
 					return true
 				}
@@ -56,12 +65,16 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 		if !held {
 			return
 		}
-		// The step streamed nothing but reasoning (or nothing at all):
-		// re-request it once with the reasoning channel off. The silent
-		// attempt's reasoning stays in the transcript; the retry's answer
-		// completes the turn. A retry that is empty again is passed
-		// through as it came.
-		slog.Info("Tool step ended with no content and no tool calls; retrying with the reasoning channel disabled")
+		// The step streamed nothing but reasoning, or text that is really
+		// a leaked tool call in JSON form: re-request it once with the
+		// reasoning channel off. The silent attempt's reasoning stays in
+		// the transcript; the retry's answer completes the turn. A retry
+		// that is empty again is passed through as it came.
+		if leakedCall {
+			slog.Info("Tool step ended with leaked tool-call JSON in text; retrying with the reasoning channel disabled")
+		} else {
+			slog.Info("Tool step ended with no content and no tool calls; retrying with the reasoning channel disabled")
+		}
 		retry, err := m.LanguageModel.Stream(ctx, retryCall)
 		if err != nil {
 			yield(heldFinish)
@@ -108,4 +121,41 @@ func thinkingOffCall(call fantasy.Call) (fantasy.Call, bool) {
 	out.ProviderOptions = maps.Clone(call.ProviderOptions)
 	out.ProviderOptions[openaicompat.Name] = &updated
 	return out, true
+}
+
+// looksLikeToolCallJSON reports whether the text streamed so far ends with
+// what a leaked tool call looks like on this model: a JSON object with
+// "name" and "arguments" keys, optionally inside a markdown code fence,
+// optionally preceded by narration. The gufo loom path writes these into
+// the reasoning channel (Mode A) or, with thinking off, directly into the
+// content channel as visible text (Mode B). Detecting Mode B lets the
+// retry fire on a step that narrates then stops instead of calling.
+func looksLikeToolCallJSON(text string) bool {
+	t := strings.TrimRight(text, " \t\r\n")
+	// The model often writes ```json ... ```; the object may sit inside the
+	// fence or directly in the text. Try both endings.
+	for _, candidate := range []string{t, strings.TrimRight(strings.TrimSuffix(t, "```"), " \t\r\n")} {
+		if toolCallObjectComplete(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// toolCallObjectComplete reports whether text ends with a complete JSON
+// object carrying the "name" and "arguments" keys of a tool call. The
+// outermost object is the one that matters: nested argument objects also
+// open with "{", so the scan starts at the first brace.
+func toolCallObjectComplete(text string) bool {
+	i := strings.Index(text, "{")
+	if i < 0 {
+		return false
+	}
+	obj := text[i:]
+	if !strings.Contains(obj, "\"name\"") || !strings.Contains(obj, "\"arguments\"") {
+		return false
+	}
+	// Only a complete object counts; a partially streamed one will match
+	// on a later delta.
+	return strings.HasSuffix(obj, "}")
 }

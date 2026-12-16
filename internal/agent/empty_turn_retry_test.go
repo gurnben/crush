@@ -136,3 +136,81 @@ func TestNewEmptyTurnRetryModel_Nil(t *testing.T) {
 	t.Parallel()
 	require.Nil(t, newEmptyTurnRetryModel(nil))
 }
+
+// narrationLeakModel streams prose followed by a leaked tool-call JSON
+// block in the text channel — Mode B on a thinking-off wire — and ends
+// with finish "stop". The second call streams a proper text answer.
+type narrationLeakModel struct {
+	fakeLanguageModel
+	calls int
+}
+
+func (m *narrationLeakModel) Stream(_ context.Context, _ fantasy.Call) (fantasy.StreamResponse, error) {
+	m.calls++
+	if m.calls == 1 {
+		return func(yield func(fantasy.StreamPart) bool) {
+			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "Let me read the config files. "}) &&
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "```json\n{\"name\":\"read\",\"arguments\":{\"file_path\":\"config.yaml\"}}\n```"}) &&
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+		}, nil
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "t"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "done"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "t"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+func TestLooksLikeToolCallJSON(t *testing.T) {
+	t.Parallel()
+	require.True(t, looksLikeToolCallJSON("Sure. ```json\n{\"name\":\"read\",\"arguments\":{\"file_path\":\"x\"}}\n```"))
+	require.True(t, looksLikeToolCallJSON("{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}"))
+	require.False(t, looksLikeToolCallJSON("The directory contains a README.md and config.yaml."))
+	require.False(t, looksLikeToolCallJSON("Partial {\"name\":"))
+	require.False(t, looksLikeToolCallJSON(""))
+}
+
+func TestEmptyTurnRetryModel_RetriesLeakedTextStep(t *testing.T) {
+	t.Parallel()
+	inner := &narrationLeakModel{}
+	model := newEmptyTurnRetryModel(inner)
+	parts := collectStreamParts(t, model, toolStepCall())
+	require.Equal(t, 2, inner.calls, "a step whose text is a leaked tool call must be re-requested")
+	var finishes int
+	sawDone := false
+	for _, p := range parts {
+		switch p.Type {
+		case fantasy.StreamPartTypeFinish:
+			finishes++
+		case fantasy.StreamPartTypeTextDelta:
+			sawDone = sawDone || p.Delta == "done"
+		}
+	}
+	require.Equal(t, 1, finishes)
+	require.True(t, sawDone, "the retry's answer must complete the turn")
+}
+
+func TestEmptyTurnRetryModel_NormalProseNotRetried(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	inner := &countingStreamModel{stream: func(yield func(fantasy.StreamPart) bool) {
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "The README says the repo is empty."}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}}
+	inner.count = &calls
+	model := newEmptyTurnRetryModel(inner)
+	collectStreamParts(t, model, toolStepCall())
+	require.Equal(t, 1, calls, "ordinary prose must not trigger a retry")
+}
+
+// countingStreamModel is a fakeLanguageModel that counts Stream calls.
+type countingStreamModel struct {
+	fakeLanguageModel
+	count *int
+}
+
+func (m *countingStreamModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+	*m.count++
+	return m.fakeLanguageModel.Stream(ctx, call)
+}
