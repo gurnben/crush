@@ -214,3 +214,68 @@ func (m *countingStreamModel) Stream(ctx context.Context, call fantasy.Call) (fa
 	*m.count++
 	return m.fakeLanguageModel.Stream(ctx, call)
 }
+
+func TestNarratedToolIntent(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{
+		"Reading the current setup files first.",
+		"Let me read the config files.",
+		"I'll check the directory listing.",
+		"Now let me inspect config.yaml.",
+		"first, let me list the directory",
+		"Looking at the files now",
+		"Checking config.yaml",
+	} {
+		require.True(t, narratesToolIntent(s), "should detect narration: %q", s)
+	}
+	for _, s := range []string{
+		"The current directory contains a README.md and config.yaml.",
+		"The README says the repo is empty.",
+		"Here is the summary you asked for.",
+		"Done. The task is complete.",
+		"",
+	} {
+		require.False(t, narratesToolIntent(s), "should not detect narration: %q", s)
+	}
+}
+
+// narratingModel streams a narration of an upcoming tool call and ends with
+// finish "stop" — the remote session's Mode B shape on the thinking-off
+// wire — then answers with text on the retry.
+type narratingModel struct {
+	fakeLanguageModel
+	calls int
+}
+
+func (m *narratingModel) Stream(_ context.Context, _ fantasy.Call) (fantasy.StreamResponse, error) {
+	m.calls++
+	if m.calls == 1 {
+		return func(yield func(fantasy.StreamPart) bool) {
+			_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "t"}) &&
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "Reading the current setup files first."}) &&
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "t"}) &&
+				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+		}, nil
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "t"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "done"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "t"}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+	}, nil
+}
+
+func TestEmptyTurnRetryModel_RetriesNarratedStep(t *testing.T) {
+	t.Parallel()
+	inner := &narratingModel{}
+	model := newEmptyTurnRetryModel(inner)
+	parts := collectStreamParts(t, model, toolStepCall())
+	require.Equal(t, 2, inner.calls, "a narrated-but-uncalled step must be re-requested")
+	var finishes int
+	for _, p := range parts {
+		if p.Type == fantasy.StreamPartTypeFinish {
+			finishes++
+		}
+	}
+	require.Equal(t, 1, finishes, "the retry's answer carries the only finish part")
+}

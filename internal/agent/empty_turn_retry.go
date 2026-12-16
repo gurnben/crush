@@ -39,7 +39,7 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 	retryCall, canRetry := thinkingOffCall(call)
 	return func(yield func(fantasy.StreamPart) bool) {
 		sawText, sawToolCall := false, false
-		leakedCall := false
+		leakedCall, narratedIntent := false, false
 		heldFinish, held := fantasy.StreamPart{}, false
 		textBuf := strings.Builder{}
 		inner(func(part fantasy.StreamPart) bool {
@@ -51,11 +51,14 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 					if !leakedCall && looksLikeToolCallJSON(textBuf.String()) {
 						leakedCall = true
 					}
+					if !narratedIntent && narratesToolIntent(textBuf.String()) {
+						narratedIntent = true
+					}
 				}
 			case fantasy.StreamPartTypeToolCall:
 				sawToolCall = true
 			case fantasy.StreamPartTypeFinish:
-				if canRetry && !sawToolCall && len(call.Tools) > 0 && (!sawText || leakedCall) {
+				if canRetry && !sawToolCall && len(call.Tools) > 0 && (!sawText || leakedCall || narratedIntent) {
 					held, heldFinish = true, part
 					return true
 				}
@@ -72,6 +75,8 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 		// that is empty again is passed through as it came.
 		if leakedCall {
 			slog.Info("Tool step ended with leaked tool-call JSON in text; retrying with the reasoning channel disabled")
+		} else if narratedIntent {
+			slog.Info("Tool step ended with narration of a tool call but no tool calls; retrying with the reasoning channel disabled")
 		} else {
 			slog.Info("Tool step ended with no content and no tool calls; retrying with the reasoning channel disabled")
 		}
@@ -123,6 +128,62 @@ func thinkingOffCall(call fantasy.Call) (fantasy.Call, bool) {
 	return out, true
 }
 
+// narratesToolIntent reports whether the text streamed so far ends with a
+// narration of an upcoming tool call that never arrived: a sentence in the
+// present or future tense announcing a read, list, search, run, or similar
+// action on a file or directory. The gufo loom path with the reasoning
+// channel open produces these on agentic turns: the model writes "Let me
+// read the config files" or "Reading the current setup files first." and
+// then ends the step with finish "stop" instead of emitting the call. A
+// step whose text is such a narration, with no tool call, is retried the
+// same way as a leaked one. Ordinary prose that merely mentions files does
+// not match: the narration must end the text, in a verb phrase that names
+// the action.
+func narratesToolIntent(text string) bool {
+	t := strings.TrimRight(text, " \t\r\n`*.")
+	if t == "" {
+		return false
+	}
+	// Only the last sentence is examined: the narration that ends the step
+	// is the one that matters. Sentence boundaries are newlines and
+	// terminal punctuation followed by whitespace or end of text; a period
+	// inside a filename or identifier is not a boundary.
+	if i := lastSentenceStart(t); i > 0 {
+		t = strings.TrimLeft(t[i:], " \t")
+	}
+	lower := strings.ToLower(strings.TrimSpace(t))
+	// Strip a leading discourse adverb ("Now", "First", "Next", "Then")
+	// before matching the narration prefixes.
+	for _, adv := range []string{"now", "first", "next", "then", "okay", "ok", "alright", "so"} {
+		trimmed := strings.TrimLeft(lower, " \t")
+		if strings.HasPrefix(trimmed, adv+" ") || strings.HasPrefix(trimmed, adv+",") {
+			lower = strings.TrimLeft(strings.TrimPrefix(trimmed, adv), " \t,")
+			break
+		}
+	}
+	for _, prefix := range []string{
+		"let me ", "i'll ", "i will ", "let's ",
+		"i should ", "i need to ",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	// Gerund openers: "Reading the config files", "Checking the directory".
+	gerunds := []string{
+		"reading ", "listing ", "checking ", "looking ", "searching ",
+		"running ", "executing ", "opening ", "fetching ", "inspecting ",
+		"examining ", "reviewing ", "scanning ", "browsing ", "viewing ",
+		"finding ", "locating ", "grep", "cat ", "ls ", "head ", "tail ",
+	}
+	for _, g := range gerunds {
+		if strings.HasPrefix(lower, g) {
+			return true
+		}
+	}
+	return false
+}
+
 // looksLikeToolCallJSON reports whether the text streamed so far ends with
 // what a leaked tool call looks like on this model: a JSON object with
 // "name" and "arguments" keys, optionally inside a markdown code fence,
@@ -158,4 +219,25 @@ func toolCallObjectComplete(text string) bool {
 	// Only a complete object counts; a partially streamed one will match
 	// on a later delta.
 	return strings.HasSuffix(obj, "}")
+}
+
+// lastSentenceStart returns the index just past the last sentence boundary
+// in text, or 0 when there is none. A boundary is a newline, or terminal
+// punctuation (".", "!", "?") followed by whitespace or the end of the
+// text. Punctuation inside a word (a filename's dot, an identifier's
+// period) is not a boundary, so "Now let me inspect config.yaml." keeps
+// its whole sentence.
+func lastSentenceStart(text string) int {
+	start := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\n':
+			start = i + 1
+		case '.', '!', '?':
+			if i+1 >= len(text) || text[i+1] == ' ' || text[i+1] == '\t' {
+				start = i + 1
+			}
+		}
+	}
+	return start
 }
