@@ -279,3 +279,76 @@ func TestEmptyTurnRetryModel_RetriesNarratedStep(t *testing.T) {
 	}
 	require.Equal(t, 1, finishes, "the retry's answer carries the only finish part")
 }
+
+// flakyToolStepModel streams a broken step (no tool calls) on its first
+// nBroken calls and a proper tool call afterwards: the retry must keep
+// re-requesting until the step comes back whole.
+type flakyToolStepModel struct {
+	fakeLanguageModel
+	calls     int
+	nBroken   int
+	breakKind string // "empty", "leak", or "narrate"
+}
+
+func (m *flakyToolStepModel) Stream(_ context.Context, _ fantasy.Call) (fantasy.StreamResponse, error) {
+	m.calls++
+	if m.calls <= m.nBroken {
+		switch m.breakKind {
+		case "leak":
+			return func(yield func(fantasy.StreamPart) bool) {
+				_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "```json\n{\"name\":\"read\",\"arguments\":{\"file_path\":\"x\"}}\n```"}) &&
+					yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+			}, nil
+		case "narrate":
+			return func(yield func(fantasy.StreamPart) bool) {
+				_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "t", Delta: "Let me read the file."}) &&
+					yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+			}, nil
+		default:
+			return func(yield func(fantasy.StreamPart) bool) {
+				_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningDelta, ID: "r", Delta: "planning"}) &&
+					yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
+			}, nil
+		}
+	}
+	return func(yield func(fantasy.StreamPart) bool) {
+		_ = yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeToolCall, ID: "call_1", ToolCallName: "read", ToolCallInput: `{"file_path":"x"}`}) &&
+			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
+	}, nil
+}
+
+func TestEmptyTurnRetryModel_RetriesUntilStepComesBackWhole(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"empty", "leak", "narrate"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			inner := &flakyToolStepModel{nBroken: 2, breakKind: kind}
+			model := newEmptyTurnRetryModel(inner)
+			parts := collectStreamParts(t, model, toolStepCall())
+			require.Equal(t, 3, inner.calls, "two broken attempts must be re-requested until the step comes back whole")
+			var finishes int
+			sawToolCall := false
+			for _, p := range parts {
+				switch p.Type {
+				case fantasy.StreamPartTypeFinish:
+					finishes++
+				case fantasy.StreamPartTypeToolCall:
+					sawToolCall = true
+				}
+			}
+			require.Equal(t, 1, finishes, "the whole step carries the only finish part")
+			require.True(t, sawToolCall, "the turn must end on the model's real tool call")
+		})
+	}
+}
+
+func TestEmptyTurnRetryModel_StopsAtRetryBound(t *testing.T) {
+	t.Parallel()
+	// Every attempt is broken: the decorator must give up after the bound
+	// rather than loop forever, passing the last finish through.
+	inner := &flakyToolStepModel{nBroken: 100, breakKind: "empty"}
+	model := newEmptyTurnRetryModel(inner)
+	parts := collectStreamParts(t, model, toolStepCall())
+	require.Equal(t, maxEmptyTurnRetries+1, inner.calls, "the bound is the first attempt plus maxEmptyTurnRetries retries")
+	require.Equal(t, fantasy.StreamPartTypeFinish, parts[len(parts)-1].Type)
+}

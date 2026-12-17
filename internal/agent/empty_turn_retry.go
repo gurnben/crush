@@ -10,6 +10,13 @@ import (
 	"charm.land/fantasy/providers/openaicompat"
 )
 
+// maxEmptyTurnRetries bounds how many times a broken tool step is
+// re-requested. The leak is stochastic: each attempt independently comes
+// back whole or broken, so a bound of a few attempts turns a per-step
+// failure rate into a much smaller one without risking an unbounded loop
+// on a server that is broken in a way no retry can fix.
+const maxEmptyTurnRetries = 4
+
 // emptyTurnRetryModel re-requests a tool step that came back silent. Some
 // OpenAI-compatible servers — gufo's loom path with a thinking-default chat
 // template is the observed case — open the reply inside the reasoning
@@ -69,10 +76,13 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 			return
 		}
 		// The step streamed nothing but reasoning, or text that is really
-		// a leaked tool call in JSON form: re-request it once with the
-		// reasoning channel off. The silent attempt's reasoning stays in
-		// the transcript; the retry's answer completes the turn. A retry
-		// that is empty again is passed through as it came.
+		// a leaked tool call in JSON form, or a narration of a call that
+		// never arrived: re-request it with the reasoning channel off.
+		// The leak is stochastic per attempt, so one retry is not enough:
+		// the retry itself can come back silent, leak again, or narrate
+		// again. Keep re-requesting while the step stays broken, up to a
+		// bound, and pass the last attempt through as it came. The
+		// silent attempts' reasoning stays in the transcript.
 		if leakedCall {
 			slog.Info("Tool step ended with leaked tool-call JSON in text; retrying with the reasoning channel disabled")
 		} else if narratedIntent {
@@ -80,12 +90,43 @@ func (m emptyTurnRetryModel) Stream(ctx context.Context, call fantasy.Call) (fan
 		} else {
 			slog.Info("Tool step ended with no content and no tool calls; retrying with the reasoning channel disabled")
 		}
-		retry, err := m.LanguageModel.Stream(ctx, retryCall)
-		if err != nil {
-			yield(heldFinish)
-			return
+		for attempt := 0; attempt < maxEmptyTurnRetries; attempt++ {
+			retry, err := m.LanguageModel.Stream(ctx, retryCall)
+			if err != nil {
+				yield(heldFinish)
+				return
+			}
+			retryText := strings.Builder{}
+			retryHadToolCall := false
+			retrySawFinish := false
+			var heldRetry *fantasy.StreamPart
+			retry(func(part fantasy.StreamPart) bool {
+				switch part.Type {
+				case fantasy.StreamPartTypeTextDelta, fantasy.StreamPartTypeTextStart:
+					retryText.WriteString(part.Delta)
+				case fantasy.StreamPartTypeToolCall:
+					retryHadToolCall = true
+				case fantasy.StreamPartTypeFinish:
+					retrySawFinish = true
+					if !retryHadToolCall && len(call.Tools) > 0 &&
+						(retryText.Len() == 0 || looksLikeToolCallJSON(retryText.String()) || narratesToolIntent(retryText.String())) {
+						held := part
+						heldRetry = &held
+						return true
+					}
+				}
+				return yield(part)
+			})
+			if !retrySawFinish || heldRetry == nil {
+				return
+			}
+			// This retry is broken too; hold its finish and try again.
+			heldFinish = *heldRetry
+			if attempt+1 < maxEmptyTurnRetries {
+				slog.Info("Retry of the tool step is still broken; re-requesting again")
+			}
 		}
-		retry(yield)
+		yield(heldFinish)
 	}, nil
 }
 
